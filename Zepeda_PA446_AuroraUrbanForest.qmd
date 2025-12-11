@@ -1,0 +1,251 @@
+---
+title: "The Urban Forest of Aurora's Future"
+format: 
+  html:
+    theme: flatly
+    self-contained: true
+editor: visual
+---
+
+```{r, setup, include = F}
+knitr::opts_knit$set()
+```
+
+## Optimizing a Grant-Funded Tree Planting Program
+
+*Austin Zepeda PA 466 Course Project*
+
+This project uses an clustering model to prioritize areas of the City of Aurora where outreach and subsequent tree plantings should occur to aid in flood mitigation and improve the condition of an equitable urban forest in the City.
+
+------------------------------------------------------------------------
+
+## Packages
+
+```{r}
+#| warning: false
+#| message: false
+library(tidyverse)
+library(tidycensus)
+library(tidymodels)
+library(sf)
+library(leaflet)
+library(terra)
+library(exactextractr)
+library(cluster)
+library(factoextra)
+```
+
+## Datasets and Manipulation
+
+I first requested a shapefile of the grant project area from the City of Aurora's IT Department - GIS Division.
+
+For the layers, I chose to use poverty data by the relevant tracts from the 2023 American Community Survey to create a poverty rate feature. I downloaded a tree canopy cover dataset and impervious surfaces dataset from the National Land Cover Database, which contain raster data. Lastly, I downloaded Flood Susceptibility Index raster data from the Chicago Metropolitan Area Planning (CMAP) open data portal.
+
+```{r}
+#| warning: false
+#| message: false
+#| results: false
+#Census API data - poverty by tract
+
+state = "IL"
+county = "Kane"
+poverty_vars = c(poverty_count = "B17001_002", total_pop = 
+                   "B17001_001")
+poverty_bg = get_acs(
+  geography = "tract",
+  variables = poverty_vars,
+  state = state,
+  county = county,
+  year = 2023,
+  geometry = T)
+
+#Load grant project area
+proj_area = sf::st_read("ForestryGrantArea_ZoneLookup.shp")
+proj_vect = vect(proj_area) # Convert to vector for working with my rasters.
+
+#Read in rasters for different features
+floodsusceptible = rast("FloodSusceptibilityIndex.tif")
+impervious = rast("Annual_NLCD_FctImp_2023_CU_C1V0_6Q5UJpL3FMBR0Lg9n5mT.tiff")
+canopy = rast("nlcd_tcc_conus_2021_v2021-4_6Q5UJpL3FMBR0Lg9n5mT.tiff")
+
+#Match Coordinate Reference Systems
+floodsusceptible = project(floodsusceptible, crs(proj_vect))
+impervious = project(impervious, crs(proj_vect))
+canopy = project(canopy, crs(proj_vect))
+
+plot(proj_vect)
+# There's a bounding box outside of the project area that will need to be removed.
+proj_vect$area = expanse(proj_vect)
+proj_vect2 = proj_vect[-which.max(proj_vect$area), ]
+
+plot(proj_vect2) # better.
+
+#Crop and mask layers to grant project area.
+impervious2 = mask(crop(impervious, proj_vect2), proj_vect2)
+canopy2 = mask(crop(canopy, proj_vect2), proj_vect2)
+floodsusceptible2 = mask(crop(floodsusceptible[[1]], proj_vect2), proj_vect2)
+view(poverty_bg)
+poverty_bg2 = poverty_bg %>%
+  select(GEOID, variable, estimate) %>%
+  pivot_wider(names_from = variable, values_from = estimate) %>% 
+  mutate(poverty_rate = poverty_count / total_pop)
+poverty_vect = vect(poverty_bg2)
+poverty_vect2 = project(poverty_vect, crs(proj_vect2))
+poverty_vect3 = mask(crop(poverty_vect2, proj_vect2), proj_vect2)
+poverty_vect3$ID = 1:nrow(poverty_vect3)
+view(poverty_bg2)
+
+#Mean values for each layer in each tract.
+canopy_means = extract(canopy2, poverty_vect3, fun = mean, na.rm = T)
+impervious_means = extract(impervious2, poverty_vect3, fun = mean, na.rm = T)
+floodsusceptible_means = extract(floodsusceptible2, poverty_vect3, fun = mean,
+                                 na.rm = T)
+view(canopy_means)
+view(impervious_means)
+view(floodsusceptible_means)
+
+#Combine layers into single dataframe
+combined_data = as.data.frame(poverty_vect3)
+combined_data = combined_data %>%
+  left_join(canopy_means, by = "ID") %>%
+  rename(canopy_mean = Layer_1) %>%
+  left_join(impervious_means, by = "ID") %>%
+  rename(impervious_mean = 
+           Annual_NLCD_FctImp_2023_CU_C1V0_6Q5UJpL3FMBR0Lg9n5mT) %>%
+  left_join(floodsusceptible_means, by = "ID") %>%
+  rename(floodsusceptible_mean = FloodSusceptibilityIndex_1)
+
+
+```
+
+------------------------------------------------------------------------
+
+## 
+
+## Prepare Model
+
+I decided to use a K-Means Clustering Algorithm which is an unsupervised ML model that clusters unlabeled data using their Euclidean distances.
+
+```{r}
+model_data = combined_data %>%
+  select(poverty_rate, canopy_mean, impervious_mean, floodsusceptible_mean)
+
+recipe = recipe(~ ., data = model_data) %>%
+  step_normalize(all_predictors())
+
+prepped = prep(recipe)
+normalized_data = bake(prepped, new_data = NULL)
+
+```
+
+## Run and Evaluate Model
+
+```{r}
+set.seed(446)
+#Try different numbers of k clusters and elbow method to select best value of k
+elbow = map_dbl(1:10, ~ kmeans(normalized_data, centers = ., 
+                               nstart = 10)$tot.withinss)
+
+
+plot(1:10, elbow, type = "b", pch = 19, xlab = "clusters", ylab = "WSS", 
+     main = "Elbow Method")
+
+#5 seems to be the best value, as it begins to plateau after that.
+set.seed(446)
+final_model = kmeans(normalized_data, centers = 5, nstart = 50)
+combined_data$cluster = factor(final_model$cluster)
+
+poverty_vect3$cluster = combined_data$cluster
+plot(poverty_vect3, "cluster")
+
+#Silhouette Method
+silhouette = silhouette(final_model$cluster, dist(normalized_data))
+fviz_silhouette(silhouette) +
+  labs(title = "Silhouette for Final Model")
+
+
+```
+
+Values are bounded by -1 and 1, with a value of \>0.5 being interpreted as a good cluster. It seems that clusters 3 and 5 are the most cohesive and show better separation than the others. Clusters 1 and 2 are weaker, and overall, there is only moderate separation.
+
+## Ordering by Vulnerability within Tracts
+
+K-means does not order clusters inherently. The labels for each cluster are assigned arbitrarily from the initial centroids. I will need to create a total vulnerability score per tract using the clusters.
+
+```{r}
+#First, let's summarize mean values for each cluster
+cluster_summary = combined_data %>%
+  group_by(cluster) %>%
+  summarise(poverty = mean(poverty_rate, na.rm = T), impervious = mean(
+    impervious_mean, na.rm = T), flood = mean(floodsusceptible_mean, na.rm = T),
+    canopy = mean(canopy_mean, na.rm = T))
+
+#Next, we need to create a scale for vulnerability. We would put weight on high poverty, high impervious surfaces, high flood susceptibility, and subtract canopy cover since lower cover = higher vulnerability.
+combined_data$vulnerability_score = with(combined_data, scale(impervious_mean) +
+                                           scale(floodsusceptible_mean) +
+                                           scale(poverty_rate) - scale(
+                                             canopy_mean))
+# A higher score is more vulnerable.
+```
+
+Then, we can apply scores to each cluster and arrange them. The results must be joined to original data.
+
+```{r}
+cluster_scores = combined_data %>%
+  group_by(cluster) %>%
+  summarise(mean_vulnerability = mean(vulnerability_score, na.rm = T)) %>%
+  arrange(desc(mean_vulnerability)) %>%
+  mutate(cluster_ordered = row_number())
+
+combined_data = combined_data %>%
+  left_join(cluster_scores, by = "cluster") %>%
+  mutate(cluster = cluster_ordered)
+
+```
+
+## Visualizing Priority Areas
+
+```{r}
+#Ready for mapping. Cluster info, now reordered, needs to be added to the data,
+#which needs to be of class sf
+grant_priority_sf = sf::st_as_sf(poverty_vect3)
+grant_priority_sf = grant_priority_sf %>%
+  left_join(combined_data %>% dplyr::select(ID, cluster), by = "ID")
+grant_priority_sf = grant_priority_sf %>%
+  #Keep only the new cluster column and rename
+  mutate(cluster = cluster.y) %>%
+  select(-cluster.x, -cluster.y)
+
+#Reproject for Leaflet.
+grant_priority_WGS84 = st_transform(grant_priority_sf, crs = 4326)
+
+#Factor and redefine order of clusters for better mapping.
+grant_priority_WGS84$cluster = factor(grant_priority_WGS84$cluster, levels = 
+                                        rev(sort(unique(
+                                          grant_priority_WGS84$cluster))))
+
+pal = colorFactor("Reds", domain = grant_priority_WGS84$cluster)
+leaflet(grant_priority_WGS84) %>%
+  addProviderTiles("CartoDB.Positron") %>%
+  addPolygons(fillColor = ~pal(cluster), fillOpacity = 0.8, color = "white",
+              weight = 1, popup = ~paste0("Cluster: ", cluster)) %>%
+  addLegend("bottomright", pal = pal, values = ~cluster, title = 
+              "Vulnerability Cluster")
+
+
+
+
+
+
+
+```
+
+## Biases and Limitations
+
+This model is based off of a strict project area as dictated by the grant awarded by the U.S. Forest Service in the Department of Agriculture. This means that the features were masked to an area that contains only 22 distinct Census tracts, making a tract the unit of analysis, when blocks would be ideal. However, the American Community Survey does not report poverty counts at the block-level. For future improvements to the model, if this data exists somewhere within the IT Department at the City of Aurora, it may yield a more accurate model.
+
+Social and ethical concerns arise when areas of a city are labeled "high vulnerability". This report follows the grant's project area and does not make any assumptions about the demographics of the City of Aurora beyond data obtained by the Census and what the U.S. Forest Service has considered "disadvantaged" in terms of access to urban forestry education and recreation.
+
+Another consideration is the selection of features. Whereas an enterprise GIS software and the City of Aurora's GIS team will have a library of hundreds of layers, I selected only a few relevant features: poverty, existing tree canopy cover, susceptibility to floods (floodplains), and the density of impervious surfaces (concrete and others). However, the model can be enriched by datasets like the density of heat-related illnesses, etc.
+
+It should also be noted that the K-means algorithm assumes clusters have a rather spherical form in the scaled space it models. In the real world, the effects of impervious surfaces, existing trees, geographic floodplains, and impoverished residents are more complex than this structure imposed by the model.
